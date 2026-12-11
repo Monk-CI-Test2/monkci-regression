@@ -1,85 +1,79 @@
-name: Regression Target
-run-name: target/${{ inputs.suite_id }}/${{ inputs.case_id }}/${{ inputs.scenario }}
-
-# One dispatchable job on a MonkCI pool. The cancel matrix and the full suite
-# drive many of these with different scenarios and then cancel, time, or grade
-# them from the outside. Nothing here is clever on purpose: the interesting
-# behaviour is what the controller does around it.
-
+name: Staging MonkCI cache receipt
+run-name: cache-receipt/${{ inputs.mode || github.event_name }}/${{ github.run_id }}
 on:
   workflow_dispatch:
     inputs:
-      suite_id:
-        description: Identifier shared by one suite run
-        required: true
-        type: string
-      case_id:
-        description: Unique case within the suite
-        required: true
-        type: string
-      scenario:
-        description: What the job does once it has a runner
-        required: true
-        default: success
+      mode:
         type: choice
-        options:
-          - success        # finish in a few seconds
-          - hold           # occupy the runner for hold_seconds, then succeed
-          - fail           # fail after a few seconds
-          - fail_once      # first attempt fails; rerun must succeed with a new job ID
-          - timeout        # GitHub ends the job, rather than a failing shell step
-          - cancel_queued  # orchestrator cancels before a runner is assigned
-          - cancel_running # orchestrator cancels after the job started
-      hold_seconds:
-        description: Seconds to occupy the runner for hold / cancel_running
-        required: false
-        default: 60
-        type: number
-      runner_label:
-        description: MonkCI pool label
-        required: false
-        default: monkci-ubuntu-24.04-4
-        type: string
-
+        required: true
+        options: [seed, exercise, verify]
+  push:
+    branches: [test/cache-receipt-1211-5603401]
+  pull_request:
+    branches: [test/cache-receipt-1211-5603401]
 permissions:
   contents: read
-
+env:
+  KEY_PREFIX: verified-cache-1211-5603401-v1
 jobs:
-  probe:
-    name: probe
-    runs-on: ${{ inputs.runner_label }}
-    timeout-minutes: ${{ inputs.scenario == 'timeout' && 1 || 20 }}
-    env:
-      SUITE_ID: ${{ inputs.suite_id }}
-      CASE_ID: ${{ inputs.case_id }}
-      SCENARIO: ${{ inputs.scenario }}
-      HOLD_SECONDS: ${{ inputs.hold_seconds }}
+  cache:
+    name: cache-${{ matrix.lane }}
+    runs-on: monkci-ubuntu-24.04-4
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON((inputs.mode == 'exercise' || inputs.mode == 'verify') && '[0,1,2,3]' || '[0]') }}
     steps:
-      - name: Marker
-        shell: bash
+      - name: Show expected identity
+        run: echo "Repository $GITHUB_REPOSITORY_ID, ref $GITHUB_REF, runner $RUNNER_NAME"
+      - name: Restore
+        if: inputs.mode == 'verify' || inputs.mode == 'exercise'
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: cache-probe
+          key: ${{ env.KEY_PREFIX }}-${{ inputs.mode == 'verify' && format('derived-{0}', matrix.lane) || 'seed' }}
+          fail-on-cache-miss: true
+      - name: Verify restored bytes
+        if: inputs.mode == 'verify' || inputs.mode == 'exercise'
         run: |
-          set -euo pipefail
-          printf 'REGRESSION_PROBE suite=%s case=%s scenario=%s run_id=%s attempt=%s runner=%s at=%s\n' \
-            "$SUITE_ID" "$CASE_ID" "$SCENARIO" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_NAME" "$(date -u +%FT%TZ)"
-          echo "- runner: \`$RUNNER_NAME\`  scenario: \`$SCENARIO\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Act
-        shell: bash
+          test "$(cat cache-probe/owner)" = "$GITHUB_REPOSITORY_ID"
+          test "$(cat cache-probe/ref)" = "$GITHUB_REF"
+      - name: Prepare repository-specific bytes
+        if: inputs.mode != 'verify'
         run: |
-          set -euo pipefail
-          case "$SCENARIO" in
-            success|cancel_queued)
-              sleep 3 ;;
-            hold|cancel_running)
-              echo "holding runner for ${HOLD_SECONDS}s"
-              for ((i=0; i<HOLD_SECONDS; i++)); do sleep 1; done ;;
-            fail)
-              sleep 3; echo "::error::deliberate failure"; exit 1 ;;
-            fail_once)
-              if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
-                echo "::error::deliberate first-attempt failure"; exit 42
-              fi ;;
-            timeout)
-              sleep 180 ;;
-            *)
-              echo "::error::unknown scenario $SCENARIO"; exit 2 ;;
-          esac
+          mkdir -p cache-probe
+          printf '%s' "$GITHUB_REPOSITORY_ID" > cache-probe/owner
+          printf '%s' "$GITHUB_REF" > cache-probe/ref
+      - name: Save
+        if: inputs.mode != 'verify'
+        uses: actions/cache/save@v4
+        with:
+          path: cache-probe
+          key: ${{ env.KEY_PREFIX }}-${{ inputs.mode == 'exercise' && format('derived-{0}', matrix.lane) || inputs.mode == 'seed' && 'seed' || format('ref-{0}', github.run_id) }}
+      - name: Acquire MonkCI Docker builder
+        if: inputs.mode == 'exercise'
+        uses: MonkCi-Inc/setup-docker-builder@v1
+        with:
+          nofallback: 'true'
+      - name: Exercise Docker lease
+        if: inputs.mode == 'exercise'
+        run: |
+          test -n "$MONKCI_BUILDER"
+          printf 'FROM scratch\nCOPY owner /owner\n' > cache-probe/Dockerfile
+          docker buildx build --builder "$MONKCI_BUILDER" --output type=cacheonly cache-probe
+  verify-ref:
+    if: github.event_name != 'workflow_dispatch'
+    needs: cache
+    runs-on: monkci-ubuntu-24.04-4
+    timeout-minutes: 10
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache-probe
+          key: ${{ env.KEY_PREFIX }}-ref-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - run: |
+          test "$(cat cache-probe/owner)" = "$GITHUB_REPOSITORY_ID"
+          test "$(cat cache-probe/ref)" = "$GITHUB_REF"
